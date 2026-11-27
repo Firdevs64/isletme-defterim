@@ -461,7 +461,16 @@ function HomePage({ profile, transactions, onNavigate, onOpenQuickPayment }) {
           ) : (
             <div className="home-txn-list-card">
               {recentTransactions.map((item) => (
-                <HomeTxnRow key={item.id} item={item} />
+                <HomeTxnRow
+                  key={item.id}
+                  item={item}
+                  onOpenCustomer={() => {
+                    const customerName = item.customer?.trim();
+                    if (customerName) {
+                      onNavigate("customers", { customerName });
+                    }
+                  }}
+                />
               ))}
             </div>
           )}
@@ -472,7 +481,7 @@ function HomePage({ profile, transactions, onNavigate, onOpenQuickPayment }) {
 }
 
 /* ---- Referans Görseldeki Son İşlemler Satırı ---- */
-function HomeTxnRow({ item }) {
+function HomeTxnRow({ item, onOpenCustomer }) {
   const normType = normalizeType(item.type);
   const income = isIncome(item.type);
   const label = getTypeLabel(item.type);
@@ -568,7 +577,25 @@ function HomeTxnRow({ item }) {
         : "amount-red";
 
   return (
-    <div className="home-txn-row">
+    <button
+      type="button"
+      className="home-txn-row"
+      onClick={onOpenCustomer}
+      disabled={!item.customer?.trim()}
+      title={
+        item.customer?.trim()
+          ? `${item.customer} cari detayını aç`
+          : "Bu işlem bir cariye bağlı değil"
+      }
+      style={{
+        width: "100%",
+        textAlign: "left",
+        font: "inherit",
+        cursor: item.customer?.trim() ? "pointer" : "default",
+        border: "none",
+        background: "transparent",
+      }}
+    >
       <div
         className="home-txn-icon-circle"
         style={{ backgroundColor: iconInfo.bg, color: iconInfo.color }}
@@ -588,7 +615,7 @@ function HomeTxnRow({ item }) {
         </strong>
         <span className="home-txn-date-val">{formatDate(item.date)}</span>
       </div>
-    </div>
+    </button>
   );
 }
 

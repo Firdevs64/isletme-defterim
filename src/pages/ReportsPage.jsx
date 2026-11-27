@@ -11,14 +11,21 @@
    - "Aylık Gelir - Gider" Çift Bar Grafik Kartı (Y Ekseni: 40k, 30k, 20k, 10k, 0 & Legend)
    - "En Çok İşlem Yapılan Cariler" Kartı (İkon, Cari Adı, İşlem Sayısı, Progress Bar, Tutar)
 ============================================================ */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { formatMoney, normalizeType } from "../utils/transactionHelpers";
 
-function ReportsPage({ transactions }) {
-  const now = new Date();
+function ReportsPage({ transactions = [], notebookId = "default" }) {
+  const now = useMemo(() => new Date(), []);
   const [period, setPeriod] = useState("month"); // month | year | range
   const [rangeFrom, setRangeFrom] = useState("");
   const [rangeTo, setRangeTo] = useState("");
+
+  // Defter değiştirildiğinde eski defterin tarih filtresini taşımayalım.
+  useEffect(() => {
+    setPeriod("month");
+    setRangeFrom("");
+    setRangeTo("");
+  }, [notebookId]);
 
   const filtered = useMemo(() => {
     return transactions.filter((t) => {
@@ -59,48 +66,53 @@ function ReportsPage({ transactions }) {
     return { totalSales, totalPurchases, totalCollections, totalPayouts };
   }, [filtered]);
 
-  /* Aylık Gelir - Gider Verisi (Son 4 Ay - Referans Görseldeki Tem, Ağu, Eyl, Eki) */
+  /* Grafik, seçilen dönemle aynı işlemleri kullanır. */
   const monthlyChartData = useMemo(() => {
-    const result = [];
-    for (let i = 3; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const y = d.getFullYear();
-      const m = d.getMonth() + 1;
-      const monthLabel = new Intl.DateTimeFormat("tr-TR", {
-        month: "short",
-      }).format(d);
+    const end =
+      period === "range" && rangeTo ? new Date(`${rangeTo}T12:00:00`) : now;
+    const validEnd = Number.isNaN(end.getTime()) ? now : end;
+    const count = period === "year" ? 12 : 4;
+    const months = Array.from({ length: count }, (_, index) => {
+      const d =
+        period === "year"
+          ? new Date(now.getFullYear(), index, 1)
+          : new Date(
+              validEnd.getFullYear(),
+              validEnd.getMonth() - (count - index - 1),
+              1,
+            );
+      const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+      return {
+        monthKey,
+        label: new Intl.DateTimeFormat("tr-TR", { month: "short" }).format(d),
+        income: 0,
+        expense: 0,
+      };
+    });
+    const byMonth = new Map(months.map((month) => [month.monthKey, month]));
+    filtered.forEach((t) => {
+      const month = byMonth.get(
+        typeof t.date === "string" ? t.date.slice(0, 7) : "",
+      );
+      if (!month) return;
+      const amount = Number(t.amount);
+      if (!Number.isFinite(amount) || amount <= 0) return;
+      const type = normalizeType(t.type);
+      if (type === "collection") month.income += amount;
+      if (type === "payout") month.expense += amount;
+    });
+    return months;
+  }, [filtered, period, rangeTo, now]);
 
-      // Gelir = Gerçek para girişi (Tahsilat)
-      const income = transactions
-        .filter((t) => {
-          if (!t.date) return false;
-          const [ty, tm] = t.date.split("-").map(Number);
-          return ty === y && tm === m && normalizeType(t.type) === "collection";
-        })
-        .reduce((s, t) => s + Number(t.amount || 0), 0);
-
-      // Gider = Gerçek para çıkışı (Ödeme)
-      const expense = transactions
-        .filter((t) => {
-          if (!t.date) return false;
-          const [ty, tm] = t.date.split("-").map(Number);
-          return ty === y && tm === m && normalizeType(t.type) === "payout";
-        })
-        .reduce((s, t) => s + Number(t.amount || 0), 0);
-
-      result.push({
-        label: monthLabel.charAt(0).toUpperCase() + monthLabel.slice(1, 3),
-        income,
-        expense,
-      });
-    }
-    return result;
-  }, [transactions, now]);
-
-  // Y ekseni tepe değeri (Varsayılan en az 40.000)
-  const maxBarValue = Math.max(
-    40000,
-    ...monthlyChartData.map((d) => Math.max(d.income, d.expense)),
+  const highestBar = Math.max(
+    0,
+    ...monthlyChartData.flatMap((d) => [d.income, d.expense]),
+  );
+  const maxBarValue = highestBar > 0 ? Math.ceil(highestBar / 4) * 4 : 4;
+  const axisLabels = Array.from({ length: 5 }, (_, i) =>
+    new Intl.NumberFormat("tr-TR", { maximumFractionDigits: 2 }).format(
+      (maxBarValue * (4 - i)) / 4,
+    ),
   );
 
   /* En Çok İşlem Yapılan Cariler */
@@ -233,23 +245,27 @@ function ReportsPage({ transactions }) {
           <div className="barchart-with-axis">
             {/* Sol Y-Ekseni Etiketleri */}
             <div className="chart-y-axis">
-              <span>40k</span>
-              <span>30k</span>
-              <span>20k</span>
-              <span>10k</span>
-              <span>0</span>
+              {axisLabels.map((value, index) => (
+                <span key={index}>{value}</span>
+              ))}
             </div>
 
             {/* Barlar */}
-            <div className="chart-bars-area">
+            <div
+              className={`chart-bars-area ${period === "year" ? "chart-bars-area-year" : ""}`}
+            >
               {monthlyChartData.map((d, idx) => {
                 const incomeHeight = Math.min(
                   100,
-                  Math.max(6, (d.income / maxBarValue) * 100),
+                  d.income === 0
+                    ? 0
+                    : Math.max(2, (d.income / maxBarValue) * 100),
                 );
                 const expenseHeight = Math.min(
                   100,
-                  Math.max(6, (d.expense / maxBarValue) * 100),
+                  d.expense === 0
+                    ? 0
+                    : Math.max(2, (d.expense / maxBarValue) * 100),
                 );
 
                 return (

@@ -47,15 +47,55 @@ function CustomersPage({
   user,
   transactions,
   customerRecords,
+  initialCustomerName = "",
   deleteTransaction,
   onOpenNewTransaction,
+  notebookId = "default",
+  registerBackHandler,
 }) {
   const { showAlert, showConfirm } = useAppDialog();
+
+  // Varsayılan defterin eski kayıt yolları aynen korunur.
+  // Ek defterlerde cariler, işlemler ve cari notları ayrı saklanır.
+  const notebookPath =
+    notebookId === "default"
+      ? ["users", user?.uid]
+      : ["users", user?.uid, "notebooks", notebookId];
+  const customersCollection = (...segments) =>
+    collection(db, ...notebookPath, "customers", ...segments);
+  const transactionsCollection = () =>
+    collection(db, ...notebookPath, "transactions");
+  const customerDocument = (customerId) =>
+    doc(db, ...notebookPath, "customers", customerId);
 
   const [view, setView] = useState("list"); // list | new | detail | addNote
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all"); // all | receivable | payable | other
   const [selectedName, setSelectedName] = useState(null);
+  useEffect(() => {
+    setSelectedName(null);
+    setView("list");
+    setCustomerNotes([]);
+  }, [notebookId]);
+  useEffect(() => {
+    if (!registerBackHandler) return;
+
+    const handler = () => {
+      if (view === "addNote") {
+        setView("detail");
+        return true;
+      }
+      if (view === "detail" || view === "new") {
+        setView("list");
+        return true;
+      }
+      return false;
+    };
+
+    registerBackHandler(handler);
+    return () => registerBackHandler(null);
+  }, [view, registerBackHandler]);
+
   const [detailTab, setDetailTab] = useState("transactions"); // transactions | notes | info
 
   // Notlar alt koleksiyonu state'i
@@ -148,6 +188,20 @@ function CustomersPage({
     });
   }, [customerRecords, transactions]);
 
+  // Ana sayfadaki işlemden gelindiğinde, kayıtlı veya işlemden türetilmiş
+  // cariyi bulup doğrudan detayını aç. Büyük/küçük harf farkını önemseme.
+  useEffect(() => {
+    const target = initialCustomerName.trim().toLocaleLowerCase("tr-TR");
+    if (!target) return;
+    const match = customers.find(
+      (customer) => customer.name.trim().toLocaleLowerCase("tr-TR") === target,
+    );
+    if (match) {
+      setSelectedName(match.name);
+      setView("detail");
+    }
+  }, [initialCustomerName, customers]);
+
   // Filtreleme
   const filteredCustomers = useMemo(() => {
     let list = customers;
@@ -171,14 +225,7 @@ function CustomersPage({
   useEffect(() => {
     if (!user || !selectedCustomer?.id || view !== "detail") return;
     setNotesLoading(true);
-    const notesRef = collection(
-      db,
-      "users",
-      user.uid,
-      "customers",
-      selectedCustomer.id,
-      "notes",
-    );
+    const notesRef = customersCollection(selectedCustomer.id, "notes");
     const q = query(notesRef, orderBy("createdAt", "desc"));
     const unsub = onSnapshot(
       q,
@@ -234,22 +281,14 @@ function CustomersPage({
       };
 
       if (editingCustomerId) {
-        await updateDoc(
-          doc(db, "users", user.uid, "customers", editingCustomerId),
-          customerData,
-        );
+        await updateDoc(customerDocument(editingCustomerId), customerData);
 
         if (
           editingCustomerOldName &&
           editingCustomerOldName.toLocaleLowerCase("tr-TR") !==
             name.toLocaleLowerCase("tr-TR")
         ) {
-          const transactionsRef = collection(
-            db,
-            "users",
-            user.uid,
-            "transactions",
-          );
+          const transactionsRef = transactionsCollection();
 
           const transactionsSnapshot = await getDocs(transactionsRef);
 
@@ -268,7 +307,7 @@ function CustomersPage({
           );
         }
       } else {
-        await addDoc(collection(db, "users", user.uid, "customers"), {
+        await addDoc(customersCollection(), {
           ...customerData,
           createdAt: serverTimestamp(),
         });
@@ -337,9 +376,7 @@ function CustomersPage({
     if (!confirmed) return;
 
     try {
-      await deleteDoc(
-        doc(db, "users", user.uid, "customers", selectedCustomer.id),
-      );
+      await deleteDoc(customerDocument(selectedCustomer.id));
 
       setSelectedName(null);
       setView("list");
@@ -367,22 +404,12 @@ function CustomersPage({
     setSavingNote(true);
 
     try {
-      await addDoc(
-        collection(
-          db,
-          "users",
-          user.uid,
-          "customers",
-          selectedCustomer.id,
-          "notes",
-        ),
-        {
-          title: noteForm.title.trim(),
-          note: noteForm.note.trim(),
-          reminder: noteForm.reminder || null,
-          createdAt: serverTimestamp(),
-        },
-      );
+      await addDoc(customersCollection(selectedCustomer.id, "notes"), {
+        title: noteForm.title.trim(),
+        note: noteForm.note.trim(),
+        reminder: noteForm.reminder || null,
+        createdAt: serverTimestamp(),
+      });
 
       setNoteForm({
         title: "",

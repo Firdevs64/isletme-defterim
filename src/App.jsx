@@ -3,7 +3,7 @@
    Firebase Auth + Firestore entegrasyonu
    Mevcut veriler (job/payment/expense) backward-compatible korundu
 ============================================================ */
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   onAuthStateChanged,
   signOut,
@@ -21,6 +21,9 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
+  writeBatch,
+  Timestamp,
   serverTimestamp,
   updateDoc,
 } from "firebase/firestore";
@@ -41,6 +44,8 @@ import NewTransactionPage from "./pages/NewTransactionPage";
 import QuickPaymentPage from "./pages/QuickPaymentPage";
 import ReportsPage from "./pages/ReportsPage";
 import MenuPage from "./pages/MenuPage";
+import DefterlerimPage from "./pages/DefterlerimPage";
+import AccountsPage from "./pages/AccountsPage";
 import PasswordResetPage from "./pages/PasswordResetPage";
 import Profile from "./pages/Profile";
 import Auth from "./components/Auth";
@@ -86,6 +91,11 @@ function App() {
     setCurrentPage(page);
     setPageParams(params);
   };
+  const customerBackRef = useRef(null);
+  const registerCustomerBackHandler = useCallback((handler) => {
+    customerBackRef.current = handler;
+  }, []);
+
   /* ---- Android Fiziksel Geri Tuşu ---- */
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
@@ -99,8 +109,16 @@ function App() {
           return;
         }
 
-        if (currentPage === "profile") {
+        if (
+          currentPage === "profile" ||
+          currentPage === "notebooks" ||
+          currentPage === "accounts"
+        ) {
           navigate("menu");
+          return;
+        }
+
+        if (currentPage === "customers" && customerBackRef.current?.()) {
           return;
         }
 
@@ -152,6 +170,72 @@ function App() {
   const [transactions, setTransactions] = useState([]);
   const [transactionsLoading, setTransactionsLoading] = useState(true);
   const [customerRecords, setCustomerRecords] = useState([]);
+  const [customersLoading, setCustomersLoading] = useState(true);
+  const [notebooks, setNotebooks] = useState([]);
+  const [notebooksLoading, setNotebooksLoading] = useState(true);
+  const [activeNotebookId, setActiveNotebookId] = useState("default");
+  const notebookRoot = (uid, notebookId) =>
+    notebookId === "default"
+      ? ["users", uid]
+      : ["users", uid, "notebooks", notebookId];
+  const activeRoot = user ? notebookRoot(user.uid, activeNotebookId) : null;
+  const notebookReady =
+    !notebooksLoading &&
+    (activeNotebookId === "default" ||
+      notebooks.some((n) => n.id === activeNotebookId));
+  const dataReady = notebookReady && !transactionsLoading && !customersLoading;
+
+  useEffect(() => {
+    if (!user?.uid) {
+      setNotebooks([]);
+      setNotebooksLoading(false);
+      setActiveNotebookId("default");
+      return;
+    }
+    const savedId =
+      localStorage.getItem(`active_notebook_${user.uid}`) || "default";
+    setActiveNotebookId(savedId);
+    setNotebooksLoading(true);
+    return onSnapshot(
+      collection(db, "users", user.uid, "notebooks"),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setNotebooks(list);
+        setNotebooksLoading(false);
+        setActiveNotebookId((current) => {
+          const next =
+            current === "default" || list.some((n) => n.id === current)
+              ? current
+              : "default";
+          if (next !== current)
+            localStorage.setItem(`active_notebook_${user.uid}`, next);
+          return next;
+        });
+      },
+      (error) => {
+        console.error("Defterler yüklenemedi:", error);
+        setNotebooksLoading(false);
+        setActiveNotebookId("default");
+      },
+    );
+  }, [user?.uid]);
+
+  const selectNotebook = (id) => {
+    if (!user?.uid) return;
+    if (id !== "default" && !notebooks.some((n) => n.id === id)) return;
+    setTransactions([]);
+    setCustomerRecords([]);
+    setTransactionsLoading(true);
+    setCustomersLoading(true);
+    setActiveNotebookId(id);
+    localStorage.setItem(`active_notebook_${user.uid}`, id);
+    navigate("home");
+  };
+
+  const activeNotebookName =
+    activeNotebookId === "default"
+      ? profile?.businessName || "Ana Defter"
+      : notebooks.find((n) => n.id === activeNotebookId)?.name || "Defter";
 
   /* ========== FIREBASE AUTH & PROFİL ========== */
   useEffect(() => {
@@ -206,14 +290,14 @@ function App() {
 
   /* ========== TRANSACTIONS LISTENER ========== */
   useEffect(() => {
-    if (!user) {
-      setTransactions([]);
-      setTransactionsLoading(false);
+    setTransactions([]);
+    if (!user || !notebookReady) {
+      setTransactionsLoading(Boolean(user));
       return;
     }
     setTransactionsLoading(true);
     const q = query(
-      collection(db, "users", user.uid, "transactions"),
+      collection(db, ...activeRoot, "transactions"),
       orderBy("createdAt", "desc"),
     );
     const unsub = onSnapshot(
@@ -228,32 +312,46 @@ function App() {
       },
     );
     return unsub;
-  }, [user]);
+  }, [user?.uid, activeNotebookId, notebookReady]);
   /* ========== DUE REMINDER CHECK ========== */
   useEffect(() => {
-    if (transactionsLoading || transactions.length === 0) return;
-
-    checkAndTriggerDueReminders(transactions);
-  }, [transactions, transactionsLoading]);
+    if (!dataReady || transactions.length === 0) return;
+    // Bildirim anahtarları farklı defterlerdeki aynı işlem ID'siyle çakışmamalıdır.
+    checkAndTriggerDueReminders(
+      transactions.map((t) => ({
+        ...t,
+        id:
+          activeNotebookId === "default" ? t.id : `${activeNotebookId}_${t.id}`,
+      })),
+    );
+  }, [transactions, dataReady, activeNotebookId]);
 
   /* ========== CUSTOMERS LISTENER ========== */
   useEffect(() => {
-    if (!user) {
-      setCustomerRecords([]);
+    setCustomerRecords([]);
+    if (!user || !notebookReady) {
+      setCustomersLoading(Boolean(user));
       return;
     }
+    setCustomersLoading(true);
     const q = query(
-      collection(db, "users", user.uid, "customers"),
+      collection(db, ...activeRoot, "customers"),
       orderBy("createdAt", "desc"),
     );
     const unsub = onSnapshot(
       q,
-      (snap) =>
-        setCustomerRecords(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
-      () => setCustomerRecords([]),
+      (snap) => {
+        setCustomerRecords(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+        setCustomersLoading(false);
+      },
+      (error) => {
+        console.error("Cari yükleme hatası:", error);
+        setCustomerRecords([]);
+        setCustomersLoading(false);
+      },
     );
     return unsub;
-  }, [user]);
+  }, [user?.uid, activeNotebookId, notebookReady]);
 
   /* ========== CARİ LİSTESİ (dropdown için) ========== */
   const customers = useMemo(() => {
@@ -266,7 +364,7 @@ function App() {
 
   /* ========== YENİ CARİ KAYDET ========== */
   const handleAddCustomer = async (data) => {
-    if (!user) return false;
+    if (!user || !dataReady) return false;
 
     const name = data.name?.trim();
 
@@ -289,7 +387,7 @@ function App() {
     }
 
     try {
-      await addDoc(collection(db, "users", user.uid, "customers"), {
+      await addDoc(collection(db, ...activeRoot, "customers"), {
         name,
         phone: data.phone?.trim() || "",
         email: data.email?.trim() || "",
@@ -311,7 +409,9 @@ function App() {
 
   /* ========== İŞLEM SİL ========== */
   const deleteTransaction = async (id) => {
-    if (!user) return;
+    if (!user || !dataReady) return;
+    const targetNotebookId = activeNotebookId;
+    const targetRoot = [...activeRoot];
 
     const confirmed = await showConfirm(
       "Bu işlemi silmek istediğinize emin misiniz?",
@@ -326,11 +426,67 @@ function App() {
     if (!confirmed) return;
 
     try {
-      await cancelDueNotification(id);
-
-      await deleteDoc(doc(db, "users", user.uid, "transactions", id));
-    } catch {
-      await showAlert("İşlem silinemedi.", {
+      const transactionRef = doc(db, ...targetRoot, "transactions", id);
+      await runTransaction(db, async (tx) => {
+        const transactionSnap = await tx.get(transactionRef);
+        if (!transactionSnap.exists()) throw new Error("İşlem zaten silinmiş.");
+        const record = transactionSnap.data();
+        const isCollection = record.type === "collection";
+        const isPayout = record.type === "payout";
+        if (record.accountId && (isCollection || isPayout)) {
+          const accountRef = doc(
+            db,
+            ...targetRoot,
+            "accounts",
+            record.accountId,
+          );
+          const accountSnap = await tx.get(accountRef);
+          if (!accountSnap.exists()) {
+            throw new Error(
+              "Bağlı kasa/banka hesabı bulunamadı. İşlem silinmedi.",
+            );
+          }
+          const balance = Number(
+            accountSnap.data().currentBalance ??
+              accountSnap.data().openingBalance ??
+              0,
+          );
+          const amount = Number(record.amount);
+          if (
+            !Number.isFinite(balance) ||
+            !Number.isFinite(amount) ||
+            amount <= 0
+          ) {
+            throw new Error(
+              "Bakiye veya işlem tutarı geçersiz. İşlem silinmedi.",
+            );
+          }
+          const delta = isCollection
+            ? -Math.round(amount * 100)
+            : Math.round(amount * 100);
+          const nextCents = Math.round(balance * 100) + delta;
+          if (nextCents < 0) {
+            throw new Error(
+              "Tahsilat silinirse hesap bakiyesi eksiye düşecek. Önce bakiyeyi kontrol edin.",
+            );
+          }
+          tx.update(accountRef, { currentBalance: nextCents / 100 });
+        }
+        tx.delete(transactionRef);
+      });
+      try {
+        await cancelDueNotification(
+          targetNotebookId === "default" ? id : `${targetNotebookId}_${id}`,
+        );
+      } catch (notificationError) {
+        console.warn(
+          "Silinen işlem bildirimi kaldırılamadı:",
+          notificationError,
+        );
+      }
+    } catch (error) {
+      console.error("İşlem silinemedi:", error);
+      await showAlert(error.message || "İşlem silinemedi.", {
         title: "Silme Başarısız",
       });
     }
@@ -359,9 +515,144 @@ function App() {
   const handleImportBackup = async ({
     transactions: importedTxns,
     customers: importedCusts,
+    expectedNotebookId,
+    backupNotebookId = null,
+    backupVersion = 1,
+    accounts: importedAccounts = [],
+    accountTransfers: importedTransfers = [],
+    customerNotes = {},
   }) => {
-    if (!user)
-      return { success: false, error: "Kullanıcı oturumu bulunamadı." };
+    if (
+      !expectedNotebookId ||
+      expectedNotebookId !== activeNotebookId ||
+      (backupNotebookId && backupNotebookId !== activeNotebookId)
+    ) {
+      return {
+        success: false,
+        error:
+          "Yedek farklı bir deftere ait veya aktif defter değişti. İşlem iptal edildi.",
+      };
+    }
+    if (!user || !dataReady)
+      return { success: false, error: "Defter verileri henüz yüklenmedi." };
+    const importRoot = [...activeRoot];
+    if (backupVersion >= 2) {
+      try {
+        const categories = [
+          "transactions",
+          "customers",
+          "accounts",
+          "accountTransfers",
+        ];
+        const existing = await Promise.all(
+          categories.map((name) =>
+            getDocs(collection(db, ...importRoot, name)),
+          ),
+        );
+        if (existing.some((snap) => !snap.empty)) {
+          return {
+            success: false,
+            error:
+              "Tam yedek yalnızca tamamen boş bir deftere geri yüklenebilir. Mevcut verileriniz korunuyor.",
+          };
+        }
+        const lists = [
+          importedTxns,
+          importedCusts,
+          importedAccounts,
+          importedTransfers,
+        ];
+        if (lists.some((list) => !Array.isArray(list))) {
+          return {
+            success: false,
+            error: "Yedek dosyasının veri yapısı geçersiz.",
+          };
+        }
+        const toFirestore = (value) => {
+          if (Array.isArray(value)) return value.map(toFirestore);
+          if (value && typeof value === "object") {
+            if (
+              Number.isInteger(value.seconds) &&
+              Number.isInteger(value.nanoseconds) &&
+              Object.keys(value).every((key) =>
+                ["seconds", "nanoseconds"].includes(key),
+              )
+            ) {
+              return new Timestamp(value.seconds, value.nanoseconds);
+            }
+            return Object.fromEntries(
+              Object.entries(value)
+                .filter(([key]) => key !== "id")
+                .map(([key, val]) => [key, toFirestore(val)]),
+            );
+          }
+          return value;
+        };
+        const writes = [];
+        categories.forEach((category, index) => {
+          lists[index].forEach((record) => {
+            if (
+              !record ||
+              typeof record !== "object" ||
+              Array.isArray(record) ||
+              typeof record.id !== "string" ||
+              !record.id ||
+              record.id.includes("/")
+            ) {
+              throw new Error(`Yedekte geçersiz ${category} kimliği var.`);
+            }
+            writes.push({
+              ref: doc(db, ...importRoot, category, record.id),
+              data: toFirestore(record),
+            });
+          });
+        });
+        for (const customer of importedCusts) {
+          const notes = customerNotes?.[customer.id] || [];
+          if (!Array.isArray(notes)) throw new Error("Cari notları geçersiz.");
+          for (const note of notes) {
+            if (
+              typeof note?.id !== "string" ||
+              !note.id ||
+              note.id.includes("/")
+            )
+              throw new Error("Cari notu kimliği geçersiz.");
+            writes.push({
+              ref: doc(
+                db,
+                ...importRoot,
+                "customers",
+                customer.id,
+                "notes",
+                note.id,
+              ),
+              data: toFirestore(note),
+            });
+          }
+        }
+        // Firestore batch sınırı 500 yazma. Büyük yedeklerde parça parça yüklenir.
+        for (let i = 0; i < writes.length; i += 400) {
+          const batch = writeBatch(db);
+          writes
+            .slice(i, i + 400)
+            .forEach(({ ref, data }) => batch.set(ref, data));
+          await batch.commit();
+        }
+        return {
+          success: true,
+          tCount: importedTxns.length,
+          cCount: importedCusts.length,
+          aCount: importedAccounts.length,
+          trCount: importedTransfers.length,
+        };
+      } catch (err) {
+        console.error("Tam yedek geri yükleme hatası:", err);
+        return {
+          success: false,
+          error: `${err.message} Büyük yedeklerde kısmi aktarım olmuş olabilir; yeniden denemeden önce defteri kontrol edin.`,
+        };
+      }
+    }
     try {
       let tCount = 0;
       let cCount = 0;
@@ -371,7 +662,7 @@ function App() {
         for (const cust of importedCusts) {
           const name = cust.name?.trim();
           if (name) {
-            await addDoc(collection(db, "users", user.uid, "customers"), {
+            await addDoc(collection(db, ...importRoot, "customers"), {
               name,
               phone: cust.phone || "",
               email: cust.email || "",
@@ -388,7 +679,7 @@ function App() {
       // İşlemleri içe aktar
       if (Array.isArray(importedTxns)) {
         for (const txn of importedTxns) {
-          await addDoc(collection(db, "users", user.uid, "transactions"), {
+          await addDoc(collection(db, ...importRoot, "transactions"), {
             type: txn.type || "sale",
             customer: txn.customer || "",
             amount: Number(txn.amount) || 0,
@@ -429,33 +720,55 @@ function App() {
        * Artık verileri güvenli şekilde silebiliriz.
        */
 
-      const transactionsSnapshot = await getDocs(
-        collection(db, "users", user.uid, "transactions"),
+      // Alt koleksiyonlar ebeveyn belge silinince otomatik silinmez.
+      // Bu nedenle bütün defterler, cariler ve cari notları temizlenir.
+      const allNotebooksSnapshot = await getDocs(
+        collection(db, "users", user.uid, "notebooks"),
       );
-
-      for (const transactionDoc of transactionsSnapshot.docs) {
-        await cancelDueNotification(transactionDoc.id);
-        await deleteDoc(transactionDoc.ref);
+      const roots = [
+        { id: "default", path: ["users", user.uid] },
+        ...allNotebooksSnapshot.docs.map((n) => ({
+          id: n.id,
+          path: ["users", user.uid, "notebooks", n.id],
+          ref: n.ref,
+        })),
+      ];
+      for (const root of roots) {
+        const transactionsSnapshot = await getDocs(
+          collection(db, ...root.path, "transactions"),
+        );
+        for (const transactionDoc of transactionsSnapshot.docs) {
+          await cancelDueNotification(
+            root.id === "default"
+              ? transactionDoc.id
+              : `${root.id}_${transactionDoc.id}`,
+          );
+          await deleteDoc(transactionDoc.ref);
+        }
+        const customersSnapshot = await getDocs(
+          collection(db, ...root.path, "customers"),
+        );
+        for (const customerDoc of customersSnapshot.docs) {
+          const notesSnapshot = await getDocs(
+            collection(db, ...root.path, "customers", customerDoc.id, "notes"),
+          );
+          for (const noteDoc of notesSnapshot.docs)
+            await deleteDoc(noteDoc.ref);
+          await deleteDoc(customerDoc.ref);
+        }
+        for (const collectionName of ["accounts", "accountTransfers"]) {
+          const extraSnapshot = await getDocs(
+            collection(db, ...root.path, collectionName),
+          );
+          for (const extraDoc of extraSnapshot.docs)
+            await deleteDoc(extraDoc.ref);
+        }
+        if (root.ref) await deleteDoc(root.ref);
       }
-
-      const customersSnapshot = await getDocs(
-        collection(db, "users", user.uid, "customers"),
-      );
-
-      for (const customerDoc of customersSnapshot.docs) {
-        await deleteDoc(customerDoc.ref);
-      }
-
-      /*
-       * Kullanıcı profil belgesini sil.
-       */
       await deleteDoc(doc(db, "users", user.uid));
 
-      /*
-       * Firestore temizliği tamamlandıktan sonra
-       * Firebase Authentication hesabını sil.
-       */
       await deleteUser(user);
+      localStorage.removeItem(`active_notebook_${user.uid}`);
 
       setProfile(null);
       setCurrentPage("home");
@@ -538,9 +851,13 @@ function App() {
   }
 
   /* ========== RENDER ========== */
-  const showNav = !["newTransaction", "quickPayment", "profile"].includes(
-    currentPage,
-  );
+  const showNav = ![
+    "newTransaction",
+    "quickPayment",
+    "profile",
+    "notebooks",
+    "accounts",
+  ].includes(currentPage);
   if (isPasswordResetPage) {
     return <PasswordResetPage />;
   }
@@ -557,96 +874,151 @@ function App() {
       />
 
       <div className="app">
-        {/* ---- ANA SAYFA ---- */}
-        {currentPage === "home" && (
-          <HomePage
-            profile={profile}
-            transactions={transactions}
-            onNavigate={navigate}
-            onOpenQuickPayment={(type) => navigate("quickPayment", { type })}
-          />
+        {notebooksLoading && (
+          <p style={{ padding: 16 }}>Defterler yükleniyor...</p>
         )}
-
-        {/* ---- CARİLER ---- */}
-        {currentPage === "customers" && (
-          <CustomersPage
-            user={user}
-            transactions={transactions}
-            customerRecords={customerRecords}
-            addCustomer={handleAddCustomer}
-            deleteTransaction={deleteTransaction}
-            onNavigate={navigate}
-            onOpenNewTransaction={(params) =>
-              navigate("newTransaction", params)
-            }
-          />
+        {!notebooksLoading && !dataReady && (
+          <p style={{ padding: 16 }}>Defter kayıtları yükleniyor...</p>
         )}
-
-        {/* ---- İŞLEMLER ---- */}
-        {currentPage === "transactions" && (
-          <TransactionsPage
-            transactions={transactions}
-            deleteTransaction={deleteTransaction}
-            onBack={() => navigate("home")}
-          />
+        {dataReady && (
+          <div
+            style={{
+              padding: "8px 16px",
+              fontSize: 13,
+              color: "var(--text-sub)",
+            }}
+          >
+            📒 Aktif Defter: <strong>{activeNotebookName}</strong>
+          </div>
         )}
+        {dataReady && (
+          <>
+            {/* ---- ANA SAYFA ---- */}
+            {currentPage === "home" && (
+              <HomePage
+                profile={profile}
+                transactions={transactions}
+                onNavigate={navigate}
+                onOpenQuickPayment={(type) =>
+                  navigate("quickPayment", { type })
+                }
+              />
+            )}
 
-        {/* ---- YENİ İŞLEM ---- */}
-        {currentPage === "newTransaction" && (
-          <NewTransactionPage
-            user={user}
-            customers={customers}
-            onBack={() => navigate(pageParams.returnTo || "home")}
-            initialType={pageParams.type || "sale"}
-            initialCustomer={pageParams.customer || ""}
-          />
-        )}
+            {/* ---- CARİLER ---- */}
+            {currentPage === "customers" && (
+              <CustomersPage
+                user={user}
+                notebookId={activeNotebookId}
+                transactions={transactions}
+                customerRecords={customerRecords}
+                initialCustomerName={pageParams.customerName || ""}
+                addCustomer={handleAddCustomer}
+                deleteTransaction={deleteTransaction}
+                onNavigate={navigate}
+                registerBackHandler={registerCustomerBackHandler}
+                onOpenNewTransaction={(params) =>
+                  navigate("newTransaction", params)
+                }
+              />
+            )}
 
-        {/* ---- HIZLI TAHSİLAT / ÖDEME ---- */}
-        {currentPage === "quickPayment" && (
-          <QuickPaymentPage
-            user={user}
-            customers={customers}
-            initialType={pageParams.type || "collection"}
-            onBack={() => navigate("home")}
-          />
-        )}
+            {/* ---- İŞLEMLER ---- */}
+            {currentPage === "transactions" && (
+              <TransactionsPage
+                notebookId={activeNotebookId}
+                transactions={transactions}
+                deleteTransaction={deleteTransaction}
+                onBack={() => navigate("home")}
+              />
+            )}
 
-        {/* ---- RAPORLAR ---- */}
-        {currentPage === "reports" && (
-          <ReportsPage transactions={transactions} />
-        )}
+            {/* ---- YENİ İŞLEM ---- */}
+            {currentPage === "newTransaction" && (
+              <NewTransactionPage
+                notebookId={activeNotebookId}
+                user={user}
+                customers={customers}
+                onBack={() => navigate(pageParams.returnTo || "home")}
+                initialType={pageParams.type || "sale"}
+                initialCustomer={pageParams.customer || ""}
+              />
+            )}
 
-        {/* ---- MENÜ ---- */}
-        {currentPage === "menu" && (
-          <MenuPage
-            profile={profile}
-            user={user}
-            transactions={transactions}
-            customerRecords={customerRecords}
-            customers={customers}
-            theme={theme}
-            toggleTheme={toggleTheme}
-            onImportBackup={handleImportBackup}
-            onNavigate={navigate}
-            onLogout={handleLogout}
-          />
-        )}
+            {/* ---- HIZLI TAHSİLAT / ÖDEME ---- */}
+            {currentPage === "quickPayment" && (
+              <QuickPaymentPage
+                notebookId={activeNotebookId}
+                user={user}
+                customers={customers}
+                initialType={pageParams.type || "collection"}
+                onBack={() => navigate("home")}
+              />
+            )}
 
-        {/* ---- PROFİL ---- */}
-        {currentPage === "profile" && (
-          <Profile
-            profile={profile}
-            onSave={handleProfileSave}
-            onBack={() => navigate("menu")}
-            onLogout={handleLogout}
-            onDeleteAccount={handleDeleteAccount}
-          />
-        )}
+            {/* ---- RAPORLAR ---- */}
+            {currentPage === "reports" && (
+              <ReportsPage
+                notebookId={activeNotebookId}
+                transactions={transactions}
+              />
+            )}
 
-        {/* ---- MOBİL ALT NAVİGASYON (Sadece mobil/tablet) ---- */}
-        {showNav && (
-          <BottomNav currentPage={currentPage} onNavigate={navigate} />
+            {/* ---- MENÜ ---- */}
+            {currentPage === "menu" && (
+              <MenuPage
+                profile={profile}
+                user={user}
+                transactions={transactions}
+                customerRecords={customerRecords}
+                customers={customers}
+                theme={theme}
+                toggleTheme={toggleTheme}
+                onImportBackup={handleImportBackup}
+                notebookId={activeNotebookId}
+                notebookName={activeNotebookName}
+                onNavigate={navigate}
+                onLogout={handleLogout}
+              />
+            )}
+
+            {/* ---- DEFTERLERİM ---- */}
+            {currentPage === "notebooks" && (
+              <DefterlerimPage
+                user={user}
+                activeNotebookId={activeNotebookId}
+                onSelectNotebook={selectNotebook}
+                profile={profile}
+                onBack={() => navigate("menu")}
+              />
+            )}
+
+            {/* ---- KASALAR VE BANKALAR ---- */}
+            {currentPage === "accounts" && (
+              <AccountsPage
+                user={user}
+                notebookId={activeNotebookId}
+                notebookName={activeNotebookName}
+                onBack={() => navigate("menu")}
+              />
+            )}
+
+            {/* ---- PROFİL ---- */}
+            {currentPage === "profile" && (
+              <Profile
+                profile={profile}
+                onSave={handleProfileSave}
+                onBack={() => navigate("menu")}
+                onLogout={handleLogout}
+                onDeleteAccount={handleDeleteAccount}
+              />
+            )}
+
+            {/* ---- MOBİL ALT NAVİGASYON (Sadece mobil/tablet) ---- */}
+            {showNav && (
+              <BottomNav currentPage={currentPage} onNavigate={navigate} />
+            )}
+          </>
         )}
       </div>
     </div>

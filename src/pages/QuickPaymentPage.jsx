@@ -1,93 +1,134 @@
-/* ============================================================
-   QuickPaymentPage — Referans Ekran 7: Hızlı Tahsilat / Ödeme
-   - Header: ← Hızlı Tahsilat / Ödeme
-   - Tahsilat / Ödeme Sekmeleri
-   - Kayıtlı Cari Seçimi
-   - Tarih
-   - Tutar
-   - Hızlı Tutar Butonları
-   - Açıklama
-   - Kaydet
-============================================================ */
-
-import { useState } from "react";
-import { addDoc, collection, serverTimestamp } from "firebase/firestore";
-
+/* Hızlı Tahsilat / Ödeme — deftere özel kasa/banka bağlantısı */
+import { useEffect, useMemo, useState } from "react";
+import {
+  collection,
+  doc,
+  onSnapshot,
+  runTransaction,
+  serverTimestamp,
+} from "firebase/firestore";
 import { db } from "../firebase";
 import { getToday } from "../utils/transactionHelpers";
 import { useAppDialog } from "../components/AppDialog";
 
-function QuickPaymentPage({
+export default function QuickPaymentPage({
   user,
-  customers,
+  customers = [],
   initialType = "collection",
   onBack,
+  notebookId = "default",
 }) {
   const { showAlert } = useAppDialog();
-
-  const today = getToday();
-
-  const [type, setType] = useState(initialType);
-
+  const [type, setType] = useState(
+    initialType === "payout" ? "payout" : "collection",
+  );
   const [form, setForm] = useState({
     customer: "",
-    date: today,
+    date: getToday(),
     amount: "",
     description: "",
   });
-
   const [saving, setSaving] = useState(false);
+  const [accounts, setAccounts] = useState([]);
+  const [accountsLoading, setAccountsLoading] = useState(true);
+  const [accountId, setAccountId] = useState("");
+  const root = useMemo(
+    () =>
+      user?.uid
+        ? notebookId === "default"
+          ? ["users", user.uid]
+          : ["users", user.uid, "notebooks", notebookId]
+        : null,
+    [user?.uid, notebookId],
+  );
 
-  // Hızlı tutar ekleme
-  const handleAddAmount = (addVal) => {
-    const current = Number(form.amount) || 0;
+  useEffect(() => {
+    setAccounts([]);
+    setAccountId("");
+    setAccountsLoading(true);
+    if (!root) {
+      setAccountsLoading(false);
+      return;
+    }
+    return onSnapshot(
+      collection(db, ...root, "accounts"),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setAccounts(list);
+        setAccountId((old) =>
+          list.some((a) => a.id === old)
+            ? old
+            : list.length === 1
+              ? list[0].id
+              : "",
+        );
+        setAccountsLoading(false);
+      },
+      (err) => {
+        console.error(err);
+        setAccountsLoading(false);
+      },
+    );
+  }, [root]);
 
-    setForm({
-      ...form,
-      amount: String(current + addVal),
-    });
-  };
-
-  // İşlemi kaydet
+  const handleAddAmount = (addVal) =>
+    setForm((prev) => ({
+      ...prev,
+      amount: String((Number(prev.amount) || 0) + addVal),
+    }));
   const handleSubmit = async (e) => {
     e.preventDefault();
-
-    if (!user) return;
-
-    if (!form.customer.trim()) {
-      await showAlert("Lütfen bir cari seçin.", {
-        title: "Eksik Bilgi",
+    if (!user || saving) return;
+    if (!form.customer.trim())
+      return showAlert("Lütfen bir cari seçin.", { title: "Eksik Bilgi" });
+    const amount = Number(form.amount);
+    if (
+      !Number.isFinite(amount) ||
+      amount <= 0 ||
+      Math.abs(amount * 100 - Math.round(amount * 100)) > 0.000001
+    )
+      return showAlert(
+        "İki ondalık basamağı geçmeyen geçerli bir tutar girin.",
+        { title: "Geçersiz Tutar" },
+      );
+    if (!form.date)
+      return showAlert("Lütfen tarih seçin.", { title: "Eksik Bilgi" });
+    if (!root || !accountId || !accounts.some((a) => a.id === accountId))
+      return showAlert("Lütfen bir kasa veya banka hesabı seçin.", {
+        title: "Hesap Seçilmedi",
       });
-      return;
-    }
-
-    const numAmount = Number(form.amount);
-
-    if (!numAmount || numAmount <= 0) {
-      await showAlert("Lütfen geçerli bir tutar girin.", {
-        title: "Geçersiz Tutar",
-      });
-      return;
-    }
-
     setSaving(true);
-
     try {
-      await addDoc(collection(db, "users", user.uid, "transactions"), {
-        type,
-        customer: form.customer.trim(),
-        title: type === "collection" ? "Tahsilat" : "Ödeme",
-        amount: numAmount,
-        date: form.date,
-        description: form.description.trim(),
-        createdAt: serverTimestamp(),
+      const accountRef = doc(db, ...root, "accounts", accountId);
+      const txnRef = doc(collection(db, ...root, "transactions"));
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(accountRef);
+        if (!snap.exists()) throw new Error("Seçilen hesap bulunamadı.");
+        const current = Number(
+          snap.data().currentBalance ?? snap.data().openingBalance ?? 0,
+        );
+        const nextCents =
+          Math.round(current * 100) +
+          (type === "collection" ? 1 : -1) * Math.round(amount * 100);
+        if (nextCents < 0)
+          throw new Error("Seçilen hesapta yeterli bakiye yok.");
+        tx.update(accountRef, { currentBalance: nextCents / 100 });
+        tx.set(txnRef, {
+          type,
+          customer: form.customer.trim(),
+          title: type === "collection" ? "Tahsilat" : "Ödeme",
+          amount,
+          date: form.date,
+          description: form.description.trim(),
+          accountId,
+          accountName: snap.data().name || "",
+          createdAt: serverTimestamp(),
+        });
       });
-
-      onBack();
+      onBack?.();
     } catch (error) {
-      console.error("Hızlı ödeme/tahsilat kaydetme hatası:", error);
-
-      await showAlert("İşlem kaydedilemedi. Lütfen tekrar deneyin.", {
+      console.error("Tahsilat/ödeme kaydedilemedi:", error);
+      await showAlert(error.message || "İşlem kaydedilemedi.", {
         title: "Kayıt Başarısız",
       });
     } finally {
@@ -97,183 +138,158 @@ function QuickPaymentPage({
 
   return (
     <div className="page sub-page quick-payment-page">
-      {/* Header */}
       <div className="custom-sub-header">
-        <button type="button" className="sub-header-back-btn" onClick={onBack}>
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <line x1="19" y1="12" x2="5" y2="12" />
-
-            <polyline points="12 19 5 12 12 5" />
-          </svg>
+        <button
+          type="button"
+          className="sub-header-back-btn"
+          onClick={onBack}
+          aria-label="Geri dön"
+        >
+          ‹
         </button>
-
         <h1 className="sub-header-title">Hızlı Tahsilat / Ödeme</h1>
       </div>
-
       <div className="screen-form-container">
-        {/* Tahsilat / Ödeme Sekmeleri */}
         <div className="qp-dual-tabs-bar">
           <button
             type="button"
-            className={`qp-dual-tab-btn ${
-              type === "collection" ? "active-collection" : ""
-            }`}
+            className={`qp-dual-tab-btn ${type === "collection" ? "active-collection" : ""}`}
             onClick={() => setType("collection")}
           >
             Tahsilat (Para Girişi)
           </button>
-
           <button
             type="button"
-            className={`qp-dual-tab-btn ${
-              type === "payout" ? "active-payout" : ""
-            }`}
+            className={`qp-dual-tab-btn ${type === "payout" ? "active-payout" : ""}`}
             onClick={() => setType("payout")}
           >
             Ödeme (Para Çıkışı)
           </button>
         </div>
-
         <form onSubmit={handleSubmit} className="standard-app-form">
-          {/* Cari */}
           <div className="field-group">
-            <label className="field-label">Cari *</label>
-
+            <label className="field-label" htmlFor="qp-customer">
+              Cari *
+            </label>
             <select
+              id="qp-customer"
               className="field-text-input"
               value={form.customer}
               onChange={(e) =>
-                setForm({
-                  ...form,
-                  customer: e.target.value,
-                })
+                setForm((prev) => ({ ...prev, customer: e.target.value }))
               }
               required
             >
               <option value="">Cari seçin</option>
-
-              {customers.map((customer) => (
-                <option key={customer} value={customer}>
-                  {customer}
+              {customers.map((c) => (
+                <option key={c} value={c}>
+                  {c}
                 </option>
               ))}
             </select>
           </div>
-
-          {/* Tarih */}
           <div className="field-group">
-            <label className="field-label">Tarih *</label>
-
+            <label className="field-label" htmlFor="qp-account">
+              {type === "collection"
+                ? "Paranın gireceği hesap *"
+                : "Paranın çıkacağı hesap *"}
+            </label>
+            <select
+              id="qp-account"
+              className="field-text-input"
+              value={accountId}
+              onChange={(e) => setAccountId(e.target.value)}
+              required
+              disabled={accountsLoading || !accounts.length}
+            >
+              <option value="">
+                {accountsLoading ? "Hesaplar yükleniyor..." : "Hesap seçin"}
+              </option>
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.type === "bank" ? "🏦" : "💵"} {a.name}
+                </option>
+              ))}
+            </select>
+            {!accountsLoading && accounts.length === 0 && (
+              <small style={{ color: "var(--text-sub)" }}>
+                Önce Menü → Kasalar ve Bankalar bölümünden hesap oluşturun.
+              </small>
+            )}
+          </div>
+          <div className="field-group">
+            <label className="field-label" htmlFor="qp-date">
+              Tarih *
+            </label>
             <div className="field-with-icon-right">
               <input
+                id="qp-date"
                 type="date"
                 className="field-text-input"
                 value={form.date}
                 onChange={(e) =>
-                  setForm({
-                    ...form,
-                    date: e.target.value,
-                  })
+                  setForm((prev) => ({ ...prev, date: e.target.value }))
                 }
                 required
               />
-
               <span className="field-right-icon">📅</span>
             </div>
           </div>
-
-          {/* Tutar */}
           <div className="field-group">
-            <label className="field-label">Tutar *</label>
-
+            <label className="field-label" htmlFor="qp-amount">
+              Tutar *
+            </label>
             <div className="field-with-icon-right">
               <input
+                id="qp-amount"
                 type="number"
-                min="0"
+                min="0.01"
                 step="0.01"
                 className="field-text-input"
-                placeholder="4.500,00 ₺"
                 value={form.amount}
                 onChange={(e) =>
-                  setForm({
-                    ...form,
-                    amount: e.target.value,
-                  })
+                  setForm((prev) => ({ ...prev, amount: e.target.value }))
                 }
                 required
               />
-
               <span className="field-right-icon">₺</span>
             </div>
-
-            {/* Hızlı Tutar Butonları */}
             <div className="quick-amount-chips-row">
-              <button
-                type="button"
-                className="quick-chip-btn"
-                onClick={() => handleAddAmount(500)}
-              >
-                +500
-              </button>
-
-              <button
-                type="button"
-                className="quick-chip-btn"
-                onClick={() => handleAddAmount(1000)}
-              >
-                +1.000
-              </button>
-
-              <button
-                type="button"
-                className="quick-chip-btn"
-                onClick={() => handleAddAmount(5000)}
-              >
-                +5.000
-              </button>
-
-              <button
-                type="button"
-                className="quick-chip-btn"
-                onClick={() => handleAddAmount(10000)}
-              >
-                +10.000
-              </button>
+              {[500, 1000, 5000, 10000].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  className="quick-chip-btn"
+                  onClick={() => handleAddAmount(v)}
+                >
+                  +{v.toLocaleString("tr-TR")}
+                </button>
+              ))}
             </div>
           </div>
-
-          {/* Açıklama */}
           <div className="field-group">
-            <label className="field-label">Açıklama</label>
-
+            <label className="field-label" htmlFor="qp-description">
+              Açıklama
+            </label>
             <textarea
+              id="qp-description"
               className="field-textarea-input"
               rows={3}
-              placeholder="Açıklama (opsiyonel)"
-              value={form.description}
               maxLength={200}
+              value={form.description}
               onChange={(e) =>
-                setForm({
-                  ...form,
-                  description: e.target.value,
-                })
+                setForm((prev) => ({ ...prev, description: e.target.value }))
               }
             />
-
             <span className="field-char-counter">
               {form.description.length}/200
             </span>
           </div>
-
-          {/* Kaydet */}
-          <button type="submit" className="primary-teal-btn" disabled={saving}>
+          <button
+            type="submit"
+            className="primary-teal-btn"
+            disabled={saving || accountsLoading || !accounts.length}
+          >
             {saving ? "Kaydediliyor..." : "Kaydet"}
           </button>
         </form>
@@ -281,5 +297,3 @@ function QuickPaymentPage({
     </div>
   );
 }
-
-export default QuickPaymentPage;

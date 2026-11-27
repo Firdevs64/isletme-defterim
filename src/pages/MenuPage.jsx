@@ -11,6 +11,8 @@
      8. Çıkış Yap
 ============================================================ */
 import { useState, useRef } from "react";
+import { collection, getDocs } from "firebase/firestore";
+import { db } from "../firebase";
 import {
   updatePassword,
   reauthenticateWithCredential,
@@ -21,7 +23,6 @@ import { getAppSettings, saveAppSettings } from "../utils/appSettings";
 import {
   exportTransactionsToCSV,
   exportCustomersToCSV,
-  exportFullBackupJSON,
   parseJSONBackupFile,
   parseCustomersCSVFile,
 } from "../utils/exportImportHelpers";
@@ -37,6 +38,8 @@ function MenuPage({
   theme = "light",
   toggleTheme,
   onImportBackup,
+  notebookId = "default",
+  notebookName = "Ana Defter",
   onNavigate,
   onLogout,
 }) {
@@ -120,6 +123,82 @@ function MenuPage({
     setTimeout(() => setSettingsSaved(false), 2200);
   };
 
+  /* ---- Aktif deftere ait JSON yedeği ---- */
+  const handleExportNotebookBackup = async () => {
+    if (!user?.uid) return;
+    const root =
+      notebookId === "default"
+        ? ["users", user.uid]
+        : ["users", user.uid, "notebooks", notebookId];
+    try {
+      // Sunucudan güncel ve tutarlı bir anlık görünüm alınır.
+      const [txSnap, customerSnap, accountSnap, transferSnap] =
+        await Promise.all([
+          getDocs(collection(db, ...root, "transactions")),
+          getDocs(collection(db, ...root, "customers")),
+          getDocs(collection(db, ...root, "accounts")),
+          getDocs(collection(db, ...root, "accountTransfers")),
+        ]);
+      const toRecords = (snap) =>
+        snap.docs.map((item) => ({ id: item.id, ...item.data() }));
+      const tx = toRecords(txSnap);
+      const cust = toRecords(customerSnap);
+      const accounts = toRecords(accountSnap);
+      const accountTransfers = toRecords(transferSnap);
+      // Cari notları da eksiksiz yedeklenir.
+      const customerNotes = {};
+      await Promise.all(
+        customerSnap.docs.map(async (item) => {
+          const notes = await getDocs(
+            collection(db, ...root, "customers", item.id, "notes"),
+          );
+          customerNotes[item.id] = toRecords(notes);
+        }),
+      );
+      const payload = {
+        appName: "İşletme Defteri",
+        appVersion: "1.0.0",
+        backupVersion: 2,
+        backupScope: "notebook",
+        notebookId,
+        notebookName,
+        exportedAt: new Date().toISOString(),
+        profile,
+        counts: {
+          transactions: tx.length,
+          customers: cust.length,
+          accounts: accounts.length,
+          accountTransfers: accountTransfers.length,
+        },
+        transactions: tx,
+        customers: cust,
+        accounts,
+        accountTransfers,
+        customerNotes,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: "application/json;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      const safeName = notebookName
+        .replace(/[^a-zA-Z0-9\u00c0-\u024f\u1e00-\u1eff_-]+/g, "_")
+        .slice(0, 60);
+      anchor.href = url;
+      anchor.download = `IsletmeDefterim_${safeName}_Yedek_${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      console.error("Tam yedek oluşturulamadı:", err);
+      await showAlert(
+        "Yedek hazırlanamadı. İnternet bağlantınızı kontrol edip yeniden deneyin.",
+        { title: "Yedekleme Başarısız" },
+      );
+    }
+  };
+
   /* ---- JSON Dosyası Seçildiğinde ---- */
   const handleSelectJSON = async (e) => {
     const file = e.target.files?.[0];
@@ -128,8 +207,20 @@ function MenuPage({
     setImportResult(null);
     try {
       const parsed = await parseJSONBackupFile(file);
+      const raw = JSON.parse(await file.text());
       setBackupFile(file);
-      setBackupPreview(parsed);
+      setBackupPreview({
+        ...parsed,
+        notebookId: raw.notebookId,
+        notebookName: raw.notebookName,
+        backupScope: raw.backupScope,
+        backupVersion: raw.backupVersion,
+        accounts: Array.isArray(raw.accounts) ? raw.accounts : [],
+        accountTransfers: Array.isArray(raw.accountTransfers)
+          ? raw.accountTransfers
+          : [],
+        customerNotes: raw.customerNotes || {},
+      });
     } catch (err) {
       setImportError(err.message);
       setBackupFile(null);
@@ -138,17 +229,44 @@ function MenuPage({
   };
 
   /* ---- JSON Yedeğini Geri Yükle / Onayla ---- */
-  const handleExecuteImport = async () => {
+  const handleExecuteImport = async (restoreAsNew = false) => {
     if (!backupPreview || !onImportBackup) return;
+    if (
+      !restoreAsNew &&
+      backupPreview.notebookId &&
+      backupPreview.notebookId !== notebookId
+    ) {
+      setImportError(
+        `Bu yedek "${backupPreview.notebookName || backupPreview.notebookId}" defterine ait. Önce o deftere geçmelisiniz.`,
+      );
+      return;
+    }
+    const isFullBackup = backupPreview.backupVersion >= 2;
+    const legacyBackup = !backupPreview.notebookId;
+    const message = restoreAsNew
+      ? `Yedekten YENİ ve bağımsız bir defter oluşturulacak. Mevcut defterler değişmeyecek. Devam edilsin mi?`
+      : isFullBackup
+        ? `Bu tam yedek ${backupPreview.transactions.length} işlem, ${backupPreview.customers.length} cari, ${backupPreview.accounts.length} hesap ve ${backupPreview.accountTransfers.length} transfer içeriyor. Güvenlik için TAM geri yükleme yalnızca tamamen boş deftere yapılabilir. Mevcut kayıtlar silinmeyecek. Devam edilsin mi?`
+        : legacyBackup
+          ? `Bu eski yedekte defter kimliği bulunmuyor. ${notebookName} defterine ${backupPreview.customers.length} cari ve ${backupPreview.transactions.length} işlem EKLENECEK. Devam edilsin mi?`
+          : `${notebookName} defterine ${backupPreview.customers.length} cari ve ${backupPreview.transactions.length} işlem EKLENECEK. Mevcut kayıtlar silinmez; aynı kayıtlar tekrar eklenebilir. Devam edilsin mi?`;
+    if (!window.confirm(message)) return;
     setImportLoading(true);
     setImportError("");
     try {
       const res = await onImportBackup({
         transactions: backupPreview.transactions,
         customers: backupPreview.customers,
+        expectedNotebookId: notebookId,
+        backupNotebookId: backupPreview.notebookId || null,
+        backupVersion: backupPreview.backupVersion || 1,
+        accounts: backupPreview.accounts,
+        accountTransfers: backupPreview.accountTransfers,
+        customerNotes: backupPreview.customerNotes,
+        restoreAsNew,
       });
       if (res.success) {
-        setImportResult(res);
+        setImportResult({ ...res, restoredAsNew: Boolean(res.newNotebookId) });
         setBackupPreview(null);
         setBackupFile(null);
         if (jsonInputRef.current) jsonInputRef.current.value = "";
@@ -178,6 +296,7 @@ function MenuPage({
       const res = await onImportBackup({
         transactions: [],
         customers: parsed.customers,
+        expectedNotebookId: notebookId,
       });
       if (res.success) {
         setImportResult(res);
@@ -660,17 +779,15 @@ function MenuPage({
                   <div className="data-card-info">
                     <strong>Tam Sistem Yedeği (.json)</strong>
                     <span>
-                      Tüm veritabanınızı tek bir dosya olarak arşivleyin ve
-                      saklayın.
+                      Yalnızca aktif defterin carilerini ve işlemlerini
+                      arşivleyin.
                     </span>
                   </div>
                 </div>
                 <button
                   type="button"
                   className="data-export-btn full-backup"
-                  onClick={() =>
-                    exportFullBackupJSON(transactions, customerRecords, profile)
-                  }
+                  onClick={handleExportNotebookBackup}
                 >
                   <svg
                     viewBox="0 0 24 24"
@@ -778,6 +895,48 @@ function MenuPage({
                 {backupPreview && (
                   <div className="import-preview-box">
                     <strong>Yedek Dosyası Doğrulandı:</strong>
+                    <p
+                      style={{
+                        margin: "8px 0",
+                        fontSize: 13,
+                        color: "var(--text-sub)",
+                      }}
+                    >
+                      Aktif defter: <strong>{notebookName}</strong>
+                    </p>
+                    <p
+                      style={{
+                        margin: "8px 0",
+                        fontSize: 13,
+                        color: "var(--text-sub)",
+                      }}
+                    >
+                      Yedek defteri:{" "}
+                      <strong>
+                        {backupPreview.notebookName ||
+                          "Belirtilmemiş (eski yedek)"}
+                      </strong>
+                    </p>
+                    {backupPreview.backupVersion >= 2 && (
+                      <button
+                        type="button"
+                        className="data-file-select-btn"
+                        disabled={importLoading}
+                        onClick={() => handleExecuteImport(true)}
+                        style={{ marginTop: 10, width: "100%" }}
+                      >
+                        {importLoading
+                          ? "Yükleniyor..."
+                          : "Yeni Defter Olarak Geri Yükle"}
+                      </button>
+                    )}
+                    {backupPreview.notebookId &&
+                      backupPreview.notebookId !== notebookId && (
+                        <div className="form-error-banner">
+                          Bu yedek farklı bir deftere ait. Geri yüklemek için
+                          önce o deftere geçin.
+                        </div>
+                      )}
                     <div className="preview-stat-grid">
                       <div className="preview-stat-item">
                         <span>İşlem Sayısı</span>
@@ -798,14 +957,38 @@ function MenuPage({
                     <button
                       type="button"
                       className="primary-teal-btn"
-                      disabled={importLoading}
-                      onClick={handleExecuteImport}
+                      disabled={
+                        importLoading ||
+                        Boolean(
+                          backupPreview.notebookId &&
+                          backupPreview.notebookId !== notebookId,
+                        )
+                      }
+                      onClick={() => handleExecuteImport(false)}
                       style={{ marginTop: 10 }}
                     >
                       {importLoading
                         ? "Veriler Aktarılıyor..."
                         : "Verileri Sisteme Geri Yükle"}
                     </button>
+                    {backupPreview.notebookId &&
+                      backupPreview.notebookId !== notebookId && (
+                        <p
+                          style={{
+                            marginTop: 10,
+                            fontSize: 13,
+                            color: "var(--text-sub)",
+                            textAlign: "center",
+                          }}
+                        >
+                          Geri yüklemek için önce{" "}
+                          <strong>
+                            {backupPreview.notebookName ||
+                              "yedek dosyasının ait olduğu defter"}
+                          </strong>{" "}
+                          defterine geçin.
+                        </p>
+                      )}
                   </div>
                 )}
               </div>
@@ -874,8 +1057,13 @@ function MenuPage({
               )}
               {importResult && (
                 <div className="form-success-banner">
-                  ✓ Veriler başarıyla aktarıldı! ({importResult.cCount} Cari,{" "}
-                  {importResult.tCount} İşlem eklendi).
+                  ✓{" "}
+                  {importResult.restoredAsNew
+                    ? "Yeni defter oluşturuldu! Menü → Defterlerim bölümünden geçebilirsiniz."
+                    : "Veriler başarıyla aktarıldı!"}{" "}
+                  ({importResult.cCount} Cari, {importResult.tCount} İşlem,{" "}
+                  {importResult.aCount || 0} Hesap,
+                  {importResult.trCount || 0} Transfer).
                 </div>
               )}
             </div>
@@ -1028,6 +1216,53 @@ function MenuPage({
               </svg>
             </div>
             <span className="menu-item-text">Profil Bilgileri</span>
+            <span className="menu-item-chevron">›</span>
+          </button>
+
+          {/* Çoklu işletme defterleri */}
+          <button
+            type="button"
+            className="menu-single-row-item"
+            onClick={() => onNavigate("notebooks")}
+          >
+            <div className="menu-item-icon-wrap">
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <rect x="4" y="3" width="15" height="18" rx="2" />
+                <path d="M8 7h7M8 11h7M8 15h4" />
+              </svg>
+            </div>
+            <span className="menu-item-text">Defterlerim</span>
+            <span className="menu-item-chevron">›</span>
+          </button>
+
+          {/* Aktif deftere ait kasalar ve banka hesapları */}
+          <button
+            type="button"
+            className="menu-single-row-item"
+            onClick={() => onNavigate("accounts")}
+          >
+            <div className="menu-item-icon-wrap">
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <rect x="3" y="6" width="18" height="15" rx="2" />
+                <path d="M3 10h18M7 6V4a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v2" />
+                <path d="M16 15h3" />
+              </svg>
+            </div>
+            <span className="menu-item-text">Kasalar ve Bankalar</span>
             <span className="menu-item-chevron">›</span>
           </button>
 

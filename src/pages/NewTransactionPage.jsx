@@ -12,8 +12,15 @@
    - Açıklama
    - Kaydet Butonu (Teal)
 ============================================================ */
-import { useMemo, useState } from "react";
-import { addDoc, collection, serverTimestamp } from "firebase/firestore";
+import { useEffect, useMemo, useState } from "react";
+import {
+  addDoc,
+  collection,
+  doc,
+  onSnapshot,
+  runTransaction,
+  serverTimestamp,
+} from "firebase/firestore";
 import { db } from "../firebase";
 import { formatMoney, getToday } from "../utils/transactionHelpers";
 import { useAppDialog } from "../components/AppDialog";
@@ -113,6 +120,7 @@ function NewTransactionPage({
   onBack,
   initialType = "sale",
   initialCustomer = "",
+  notebookId = "default",
 }) {
   const { showAlert } = useAppDialog();
   const today = getToday();
@@ -134,6 +142,48 @@ function NewTransactionPage({
   });
 
   const [saving, setSaving] = useState(false);
+  const [accounts, setAccounts] = useState([]);
+  const [accountsLoading, setAccountsLoading] = useState(true);
+  const [accountId, setAccountId] = useState("");
+  const root = useMemo(
+    () =>
+      user?.uid
+        ? notebookId === "default"
+          ? ["users", user.uid]
+          : ["users", user.uid, "notebooks", notebookId]
+        : null,
+    [user?.uid, notebookId],
+  );
+  const moneyMovement =
+    selectedType === "collection" || selectedType === "payout";
+  useEffect(() => {
+    setAccounts([]);
+    setAccountId("");
+    setAccountsLoading(true);
+    if (!root) {
+      setAccountsLoading(false);
+      return;
+    }
+    return onSnapshot(
+      collection(db, ...root, "accounts"),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setAccounts(list);
+        setAccountId((old) =>
+          list.some((a) => a.id === old)
+            ? old
+            : list.length === 1
+              ? list[0].id
+              : "",
+        );
+        setAccountsLoading(false);
+      },
+      (err) => {
+        console.error("Hesaplar yüklenemedi:", err);
+        setAccountsLoading(false);
+      },
+    );
+  }, [root]);
 
   /* ---- Toplam Tutar Hesapla (Adet/m² × Birim Fiyat veya Sabit) ---- */
   const calculatedAmount = useMemo(() => {
@@ -190,6 +240,35 @@ function NewTransactionPage({
       return;
     }
 
+    if (
+      typeof notebookId !== "string" ||
+      !notebookId.trim() ||
+      notebookId.includes("/")
+    ) {
+      await showAlert("Geçerli bir defter seçilemedi.", {
+        title: "Defter Hatası",
+      });
+      return;
+    }
+
+    if (
+      moneyMovement &&
+      (!accountId || !accounts.some((a) => a.id === accountId))
+    ) {
+      await showAlert("Lütfen bir kasa veya banka hesabı seçin.", {
+        title: "Hesap Seçilmedi",
+      });
+      return;
+    }
+    if (
+      !Number.isFinite(finalAmount) ||
+      Math.abs(finalAmount * 100 - Math.round(finalAmount * 100)) > 0.000001
+    ) {
+      await showAlert("En fazla iki ondalık basamaklı bir tutar girin.", {
+        title: "Geçersiz Tutar",
+      });
+      return;
+    }
     setSaving(true);
     try {
       const data = {
@@ -230,14 +309,56 @@ function NewTransactionPage({
         createdAt: serverTimestamp(),
       };
 
-      await addDoc(collection(db, "users", user.uid, "transactions"), data);
+      const transactionsRef =
+        notebookId === "default"
+          ? collection(db, "users", user.uid, "transactions")
+          : collection(
+              db,
+              "users",
+              user.uid,
+              "notebooks",
+              notebookId,
+              "transactions",
+            );
+
+      if (moneyMovement) {
+        const accountRef = doc(db, ...root, "accounts", accountId);
+        const transactionRef = doc(transactionsRef);
+        await runTransaction(db, async (tx) => {
+          const accountSnap = await tx.get(accountRef);
+          if (!accountSnap.exists())
+            throw new Error("Seçilen hesap bulunamadı.");
+          const balance = Number(
+            accountSnap.data().currentBalance ??
+              accountSnap.data().openingBalance ??
+              0,
+          );
+          const nextCents =
+            Math.round(balance * 100) +
+            (selectedType === "collection" ? 1 : -1) *
+              Math.round(finalAmount * 100);
+          if (nextCents < 0)
+            throw new Error("Seçilen hesapta yeterli bakiye yok.");
+          tx.update(accountRef, { currentBalance: nextCents / 100 });
+          tx.set(transactionRef, {
+            ...data,
+            accountId,
+            accountName: accountSnap.data().name || "",
+          });
+        });
+      } else {
+        await addDoc(transactionsRef, data);
+      }
       onBack();
     } catch (error) {
       console.error("İşlem kaydetme hatası:", error);
 
-      await showAlert("İşlem kaydedilemedi. Lütfen tekrar deneyin.", {
-        title: "Kayıt Başarısız",
-      });
+      await showAlert(
+        error.message || "İşlem kaydedilemedi. Lütfen tekrar deneyin.",
+        {
+          title: "Kayıt Başarısız",
+        },
+      );
     } finally {
       setSaving(false);
     }
@@ -449,6 +570,39 @@ function NewTransactionPage({
             </div>
           )}
 
+          {/* Yalnızca para hareketlerinde kasa/banka seçilir */}
+          {moneyMovement && (
+            <div className="field-group">
+              <label className="field-label" htmlFor="nt-account">
+                {selectedType === "collection"
+                  ? "Paranın gireceği hesap *"
+                  : "Paranın çıkacağı hesap *"}
+              </label>
+              <select
+                id="nt-account"
+                className="field-text-input"
+                value={accountId}
+                onChange={(e) => setAccountId(e.target.value)}
+                required
+                disabled={accountsLoading || !accounts.length}
+              >
+                <option value="">
+                  {accountsLoading ? "Hesaplar yükleniyor..." : "Hesap seçin"}
+                </option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.type === "bank" ? "🏦" : "💵"} {a.name}
+                  </option>
+                ))}
+              </select>
+              {!accountsLoading && accounts.length === 0 && (
+                <small style={{ color: "var(--text-sub)" }}>
+                  Önce Menü → Kasalar ve Bankalar bölümünden hesap oluşturun.
+                </small>
+              )}
+            </div>
+          )}
+
           {/* Açıklama */}
           <div className="field-group">
             <label className="field-label">Açıklama</label>
@@ -463,7 +617,13 @@ function NewTransactionPage({
           </div>
 
           {/* Kaydet Butonu */}
-          <button type="submit" className="primary-teal-btn" disabled={saving}>
+          <button
+            type="submit"
+            className="primary-teal-btn"
+            disabled={
+              saving || (moneyMovement && (accountsLoading || !accounts.length))
+            }
+          >
             {saving ? "Kaydediliyor..." : "Kaydet"}
           </button>
         </form>

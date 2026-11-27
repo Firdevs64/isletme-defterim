@@ -6,7 +6,7 @@
    - Tarihe Göre Gruplu Liste (Örn. 18 Ekim 2026 Pazar, 17 Ekim 2026 Cumartesi)
    - İşlem satırı: Tür ikonu, Başlık, Cari Adı, Tutar (₺), Saat
 ============================================================ */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   formatMoney,
   normalizeType,
@@ -21,8 +21,21 @@ const FILTERS = [
   { key: "payout", label: "Ödeme" },
 ];
 
-function TransactionsPage({ transactions, deleteTransaction, onBack }) {
+function TransactionsPage({
+  transactions = [],
+  deleteTransaction,
+  onBack,
+  notebookId = "default",
+}) {
   const [filter, setFilter] = useState("all");
+
+  // Defter değiştirildiğinde önceki defterin filtre seçimini taşımayalım.
+  useEffect(() => {
+    setFilter("all");
+  }, [notebookId]);
+
+  // Veri ayrımı App.jsx tarafından yapılmalıdır: transactions yalnızca
+  // seçili defterin kayıtlarını içermelidir.
 
   const filtered = useMemo(() => {
     if (filter === "all") return transactions;

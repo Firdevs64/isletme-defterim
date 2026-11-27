@@ -881,6 +881,40 @@ button {
   gap: 10px;
 }
 
+.empty-cariler-card {
+  width: 100%;
+  min-width: 0;
+  padding: 32px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.empty-cariler-card .empty-icon-circle {
+  display: block;
+  margin: 0 0 4px;
+  line-height: 1.2;
+}
+
+.empty-cariler-card strong {
+  display: block;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--text-main);
+}
+
+.empty-cariler-card > span {
+  display: block;
+  max-width: 420px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-sub);
+  overflow-wrap: anywhere;
+}
+
 .cari-item-card-btn {
   width: 100%;
   background: var(--card);
@@ -4031,4 +4065,123 @@ button {
 /* Uygulama Ayarları - alt menü butonu kapatmasın */
 .menu-sub-page .screen-form-container {
   padding-bottom: 120px;
+}
+/* Cari detay: alt aksiyonlar mobil navigasyonun arkasında kalmasın. */
+@media (max-width: 1023px) {
+  .page.sub-page:has(.cari-detail-body) {
+    padding-bottom: calc(var(--nav-height) + var(--safe-bottom) + 36px);
+  }
+  .cari-detail-body {
+    padding-bottom: 24px;
+  }
+}
+
+/* Masaüstü sol menü: navigasyon ile alt seçenekler arasındaki büyük boşluğu kaldır */
+@media (min-width: 1024px) {
+  .desktop-sidebar-nav {
+    flex: 0 0 auto;
+    overflow-y: visible;
+    padding-bottom: 12px;
+  }
+
+  .desktop-sidebar-footer {
+    flex-shrink: 0;
+    padding-top: 12px;
+  }
+
+  .desktop-sidebar {
+    overflow-y: auto;
+  }
+}
+
+/* 27.11: Masaüstü kenar çubuğunun boş alt bölümünü ana zeminle birleştir. */
+@media (min-width: 1024px) {
+  .desktop-sidebar {
+    background: var(--bg) !important;
+    box-shadow: none;
+    border-right: 1px solid var(--border);
+    align-items: stretch;
+  }
+  .desktop-sidebar-brand,
+  .desktop-sidebar-nav,
+  .desktop-sidebar-footer {
+    background: var(--card);
+  }
+  .desktop-sidebar-footer { border-bottom: 1px solid var(--border); }
+
+  /* Profil: mobildeki dar form yerine geniş, masaüstü odaklı kart. */
+  .app .profile-page {
+    width: min(100% - 48px, 860px);
+    max-width: 860px;
+    min-height: auto;
+    margin: 36px auto 60px;
+    padding: 30px 40px 42px;
+    border: 1px solid var(--border);
+    border-radius: 24px;
+    background: var(--card);
+    box-shadow: 0 10px 35px rgba(0,0,0,.045);
+    box-sizing: border-box;
+  }
+  .app .profile-intro { padding: 18px 20px 28px; }
+  .app .profile-form {
+    width: min(100%, 600px);
+    margin: 0 auto;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  .app .profile-form input { box-sizing: border-box; }
+  .app .profile-logout-button,
+  .app .profile-delete-button {
+    max-width: 600px;
+    margin-left: auto;
+    margin-right: auto;
+  }
+  .app .profile-back-button { top: 24px; left: 24px; }
+}
+/* Profil sayfasındaki üç butonu eşit genişlikte yap */
+.app .profile-page .profile-save-button,
+.app .profile-page .profile-logout-button,
+.app .profile-page .profile-delete-account-button {
+  display: block;
+  width: min(100%, 600px);
+  max-width: 600px;
+  box-sizing: border-box;
+  margin-left: auto;
+  margin-right: auto;
+}
+/* Raporlar: mobilde 12 aylık grafik ve sayfa taşmasını önle */
+.raporlar-page,
+.raporlar-page .rapor-cards-grid,
+.raporlar-page .rapor-chart-card,
+.raporlar-page .rapor-top-cariler-card {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.raporlar-page .barchart-with-axis { min-width: 0; width: 100%; }
+.raporlar-page .chart-y-axis { flex: 0 0 auto; }
+.raporlar-page .chart-bars-area { min-width: 0; width: 0; }
+.raporlar-page .chart-bar-group { min-width: 0; flex: 1 1 0; }
+.raporlar-page .chart-bar-month-label { white-space: nowrap; }
+.raporlar-page .rapor-summary-card { min-width: 0; }
+.raporlar-page .rsc-amount { overflow-wrap: anywhere; }
+.raporlar-page .top-cari-mid-wrap { min-width: 0; }
+.raporlar-page .top-cari-name { overflow-wrap: anywhere; }
+
+@media (max-width: 600px) {
+  .raporlar-page .chart-bars-area-year { justify-content: space-between; gap: 1px; }
+  .raporlar-page .chart-bars-area-year .chart-bar-group { gap: 4px; }
+  .raporlar-page .chart-bars-area-year .chart-bars-pair { gap: 2px; }
+  .raporlar-page .chart-bars-area-year .c-bar { width: clamp(3px, 1.15vw, 6px); }
+  .raporlar-page .chart-bars-area-year .chart-bar-month-label {
+    font-size: clamp(7px, 1.8vw, 9px);
+    letter-spacing: -0.35px;
+  }
+  .raporlar-page .raporlar-range-inputs-row { min-width: 0; }
+  .raporlar-page .raporlar-range-inputs-row input[type="date"] {
+    min-width: 0;
+    width: 0;
+    flex: 1 1 0;
+    box-sizing: border-box;
+  }
 }
